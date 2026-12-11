@@ -1,5 +1,6 @@
 import hashlib
 import re
+from urllib.parse import unquote
 import feedparser
 import requests
 from bs4 import BeautifulSoup
@@ -10,21 +11,26 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "application/rss+xml, application/xml, text/xml, text/html;q=0.9, */*;q=0.8",
     "Accept-Language": "en-IN,en;q=0.9",
 }
 
-DEAL_FEEDS = [
-    "https://www.desidime.com/posts.atom",
-    "https://www.desidime.com/topics.atom",
+RSS_SOURCES = [
+    "https://www.indiafreestuff.in/feed",
+    "https://www.lootdealsapp.in/feed",
+    "https://www.reddit.com/r/dealsforindia/new/.rss",
 ]
 
-REDDIT_FEEDS = [
-    "https://www.reddit.com/r/dealsforindia/new.json?limit=25",
-    "https://www.reddit.com/r/IndianGaming/search.json?q=deal+OR+discount&restrict_sr=1&sort=new&limit=15",
+MERCHANTS = [
+    "amazon.in",
+    "amzn.to",
+    "flipkart.com",
+    "fkrt.it",
+    "myntra.com",
+    "ajio.com",
+    "tatacliq.com",
+    "meesho.com",
 ]
-
-MERCHANTS = ["amazon.in", "amzn.to", "flipkart.com", "fkrt.it", "myntra.com", "ajio.com", "tatacliq.com", "meesho.com"]
 
 
 def extract_discount_percent(text: str) -> int:
@@ -35,31 +41,50 @@ def extract_discount_percent(text: str) -> int:
 
 
 def extract_prices(text: str):
-    prices = re.findall(r'(?:₹|Rs\.?\s*|INR\s*)([\d,]+)', text, re.IGNORECASE)
+    clean = BeautifulSoup(text, "html.parser").get_text(" ")
+    prices = re.findall(r'(?:₹|Rs\.?\s*|INR\s*)([\d,]+)', clean, re.IGNORECASE)
     numeric = []
     for p in prices:
         try:
             val = int(p.replace(",", ""))
-            if val > 0:
+            if 10 <= val <= 200000:
                 numeric.append(val)
         except ValueError:
             pass
     if len(numeric) >= 2:
-        deal_price = min(numeric)
-        mrp = max(numeric)
-        return deal_price, mrp
+        return min(numeric), max(numeric)
     elif len(numeric) == 1:
         return numeric[0], None
     return None, None
 
 
-def resolve_final_product_url(post_url: str) -> tuple[str, str]:
-    """
-    Follows deal aggregator pages and /go redirects to extract the direct
-    Amazon/Flipkart/Myntra merchant URL and product image.
-    """
-    product_url = post_url
+def extract_merchant_from_html(html_text: str) -> tuple[str | None, str]:
+    soup = BeautifulSoup(html_text, "html.parser")
     image_url = ""
+    img_tag = soup.find("img", src=True)
+    if img_tag and img_tag["src"].startswith("http"):
+        image_url = img_tag["src"]
+
+    for a in soup.find_all("a", href=True):
+        href = unquote(a["href"].strip())
+        if any(m in href.lower() for m in MERCHANTS):
+            # Extract direct merchant URL if wrapped in a redirect param
+            url_match = re.search(r'(https?://(?:www\.)?(?:' + '|'.join(re.escape(m) for m in MERCHANTS) + r')[^\s"\'&<>]+)', href, re.IGNORECASE)
+            if url_match:
+                clean_url = url_match.group(1)
+                if "flipkart.com" in clean_url.lower():
+                    clean_url = clean_url.split("?")[0]
+                return clean_url, image_url
+    return None, image_url
+
+
+def resolve_product_link(post_url: str, summary_html: str) -> tuple[str | None, str]:
+    # 1. First check if the RSS summary itself already contains the direct Amazon/Flipkart link
+    direct_url, image_url = extract_merchant_from_html(summary_html)
+    if direct_url:
+        return direct_url, image_url
+
+    # 2. Otherwise fetch the deal post page and extract the outbound merchant link
     try:
         resp = requests.get(post_url, headers=HEADERS, timeout=12, allow_redirects=True)
         if any(m in resp.url.lower() for m in MERCHANTS):
@@ -71,41 +96,33 @@ def resolve_final_product_url(post_url: str) -> tuple[str, str]:
             if og_img and og_img.get("content"):
                 image_url = og_img["content"]
 
-            for a in soup.find_all("a", href=True):
-                href = a["href"].strip()
-                if any(m in href.lower() for m in MERCHANTS):
-                    product_url = href.split("?")[0] if "flipkart.com" in href else href
-                    return product_url, image_url
-
-                # Follow DesiDime /go outbound redirect links
-                if "/go" in href and href.startswith("/"):
-                    try:
-                        redir = requests.head(
-                            f"https://www.desidime.com{href}",
-                            headers=HEADERS,
-                            timeout=8,
-                            allow_redirects=True,
-                        )
-                        if any(m in redir.url.lower() for m in MERCHANTS):
-                            return redir.url, image_url
-                    except Exception:
-                        pass
+            page_url, found_img = extract_merchant_from_html(resp.text)
+            if page_url:
+                return page_url, image_url or found_img
     except Exception as e:
-        print(f"[Scraper Info] Could not resolve deep link for {post_url}: {e}")
+        print(f"[Info] Could not fetch {post_url}: {e}")
 
-    return product_url, image_url
+    return None, image_url
 
 
-def fetch_from_atom_feeds(min_discount: int) -> list[dict]:
-    found = []
-    for feed_url in DEAL_FEEDS:
+def fetch_latest_deals(min_discount: int = 50) -> list[dict]:
+    deals = []
+    for feed_url in RSS_SOURCES:
         try:
-            resp = requests.get(feed_url, headers=HEADERS, timeout=12)
+            resp = requests.get(feed_url, headers=HEADERS, timeout=15)
+            print(f"[Feed] {feed_url} -> HTTP {resp.status_code}")
+            if resp.status_code != 200:
+                continue
+
             feed = feedparser.parse(resp.content)
+            print(f"[Feed] Parsed {len(feed.entries)} entries from {feed_url}")
+
             for entry in feed.entries[:20]:
                 title = entry.get("title", "").strip()
                 link = entry.get("link", "").strip()
-                summary = entry.get("summary", "") or entry.get("content", [{}])[0].get("value", "")
+                summary = entry.get("summary", "") or (
+                    entry.get("content", [{}])[0].get("value", "") if entry.get("content") else ""
+                )
 
                 combined_text = f"{title} {summary}"
                 discount = extract_discount_percent(combined_text)
@@ -114,69 +131,23 @@ def fetch_from_atom_feeds(min_discount: int) -> list[dict]:
                 if discount == 0 and deal_price and mrp and mrp > deal_price:
                     discount = round(((mrp - deal_price) / mrp) * 100)
 
-                is_hot = any(k in title.lower() for k in ["loot", "price drop", "steal", "deal", "off"])
-                if discount >= min_discount or (is_hot and deal_price is not None):
-                    deal_id = hashlib.sha256(title.lower().encode("utf-8")).hexdigest()[:16]
-                    merchant_url, image_url = resolve_final_product_url(link)
-                    found.append({
+                # Accept deals meeting min_discount OR any active deal from loot feeds when discount isn't explicitly written
+                if discount >= min_discount or (discount == 0 and deal_price is not None):
+                    merchant_url, image_url = resolve_product_link(link, summary)
+                    if not merchant_url:
+                        continue
+
+                    deal_id = hashlib.sha256(merchant_url.split("?")[0].encode("utf-8")).hexdigest()[:16]
+                    deals.append({
                         "deal_id": deal_id,
                         "title": title,
                         "raw_url": merchant_url,
                         "image_url": image_url,
-                        "discount": max(discount, min_discount),
+                        "discount": discount if discount > 0 else min_discount,
                         "deal_price": deal_price,
                         "mrp": mrp,
                     })
         except Exception as e:
-            print(f"[Feed Error] Failed parsing {feed_url}: {e}")
-    return found
+            print(f"[Feed Error] {feed_url}: {e}")
 
-
-def fetch_from_reddit(min_discount: int) -> list[dict]:
-    found = []
-    reddit_headers = {"User-Agent": "python:kkmegaloot-deal-bot:v1.0 (by /u/krish680)"}
-    for api_url in REDDIT_FEEDS:
-        try:
-            resp = requests.get(api_url, headers=reddit_headers, timeout=12)
-            if resp.status_code != 200:
-                continue
-            posts = resp.json().get("data", {}).get("children", [])
-            for item in posts:
-                post = item.get("data", {})
-                title = post.get("title", "").strip()
-                url = post.get("url", "").strip()
-                selftext = post.get("selftext", "")
-
-                if not any(m in url.lower() for m in MERCHANTS):
-                    continue
-
-                combined_text = f"{title} {selftext}"
-                discount = extract_discount_percent(combined_text)
-                deal_price, mrp = extract_prices(combined_text)
-
-                if discount == 0 and deal_price and mrp and mrp > deal_price:
-                    discount = round(((mrp - deal_price) / mrp) * 100)
-
-                if discount >= min_discount or deal_price is not None:
-                    deal_id = hashlib.sha256(url.split("?")[0].encode("utf-8")).hexdigest()[:16]
-                    thumb = post.get("thumbnail", "")
-                    image_url = thumb if thumb.startswith("http") else ""
-                    found.append({
-                        "deal_id": deal_id,
-                        "title": title,
-                        "raw_url": url,
-                        "image_url": image_url,
-                        "discount": max(discount, min_discount),
-                        "deal_price": deal_price,
-                        "mrp": mrp,
-                    })
-        except Exception as e:
-            print(f"[Reddit Feed Info] Skipped {api_url}: {e}")
-    return found
-
-
-def fetch_latest_deals(min_discount: int = 50) -> list[dict]:
-    deals = fetch_from_atom_feeds(min_discount)
-    if len(deals) < 5:
-        deals.extend(fetch_from_reddit(min_discount))
     return deals

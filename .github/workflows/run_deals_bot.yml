@@ -11,6 +11,9 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./loot-deals-bot
 
     steps:
       - name: Checkout repository

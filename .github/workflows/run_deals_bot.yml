@@ -1,0 +1,45 @@
+name: 24/7 Telegram Loot Deals Bot
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Deal Scraper & Telegram Poster
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          EARNKARO_API_TOKEN: ${{ secrets.EARNKARO_API_TOKEN }}
+          AMAZON_AFFILIATE_TAG: ${{ secrets.AMAZON_AFFILIATE_TAG }}
+          MIN_DISCOUNT_PERCENT: '50'
+          MAX_POSTS_PER_RUN: '5'
+        run: python bot.py
+
+      - name: Commit updated SQLite deal history
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data/posted_deals.db
+          git diff --quiet && git diff --staged --quiet || git commit -m "chore: update posted deals history [skip ci]"
+          git push
